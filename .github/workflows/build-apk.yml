@@ -1,0 +1,49 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # cast.bin was split into 15 MB pieces so it can be uploaded through the GitHub website.
+      - name: Join cast.bin
+        run: |
+          cd app/src/main/assets/www/cache
+          cat cast.bin.part* > cast.bin
+          rm cast.bin.part*
+          ls -la
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # three.js is not stored in the repo; it is fetched here and packed into the APK (the app runs offline).
+      - name: Add three.js
+        run: |
+          npm install --no-save --prefix "$RUNNER_TEMP/t" three@0.170.0
+          T=app/src/main/assets/www/node_modules/three
+          mkdir -p "$T/examples"
+          cp -r "$RUNNER_TEMP/t/node_modules/three/build" "$T/"
+          cp -r "$RUNNER_TEMP/t/node_modules/three/examples/jsm" "$T/examples/"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HoloScreen-APK
+          path: app/build/outputs/apk/debug/app-debug.apk

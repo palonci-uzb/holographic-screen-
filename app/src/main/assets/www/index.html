@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>V8 engine</title>
+<link rel="icon" href="data:,">
+<script type="importmap">
+{ "imports": {
+  "three": "./node_modules/three/build/three.module.js",
+  "three/addons/": "./node_modules/three/examples/jsm/"
+} }
+</script>
+<style>
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: #000;
+    overflow: hidden;
+    font-family: -apple-system, "SF Pro Text", "Helvetica Neue", Helvetica, Arial, sans-serif;
+    color: #fff;
+  }
+  /* Live webcam, mirrored like a selfie view, covering the window. The engine canvas is
+     transparent and sits on top, so the camera picture never runs through tone mapping. */
+  video#cam { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); display: none; }
+  body.cam video#cam { display: block; }
+  /* Record mode (X): the whole page is drawn mirrored while the camera is turned back, so you
+     still see yourself as in a mirror. One horizontal flip of
+     the recording then makes the camera true and the engine, the drawing sheet and all text the
+     right way round. */
+  body.record { transform: scaleX(-1); }
+  body.record video#cam { transform: none; }
+  canvas#hand-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  /* Pinch cursors: a ring that closes into a dot (hands/hand-control.js). */
+  #glassCursors { position: absolute; inset: 0; pointer-events: none; }
+  /* The frame gesture's hairline (hand points are in window pixels). */
+  #frameRect {
+    position: fixed; left: 0; top: 0; opacity: 0; pointer-events: none; box-sizing: border-box;
+    border: 1px solid rgba(255, 255, 255, 0.85); border-radius: 6px;
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.12);   /* keeps the line on a bright wall */
+    transition: opacity 0.12s linear; will-change: transform, opacity;
+  }
+  /* Grab dot: marks the lit part a pinch will take. A zero sized box placed by
+     transform, like the cursor; the ring breathes so it reads as live, not as part of the engine. */
+  .grabdot { position: fixed; left: 0; top: 0; width: 0; height: 0; opacity: 0; pointer-events: none; transition: opacity 0.12s ease-out; z-index: 1; }
+  .grabdot.on { opacity: 1; }
+  .grabdot::before, .grabdot::after { content: ""; position: absolute; border-radius: 50%; }
+  /* Points look: a plain white point, no coloured ring. The lit part's own points brighten. */
+  .grabdot::before { width: 8px; height: 8px; left: -4px; top: -4px; background: #fff; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.3); }
+  /* Metal and see-through looks (body.look-metal, set by main.js): a dot with a breathing ring. */
+  body.look-metal .grabdot::before { width: 10px; height: 10px; left: -5px; top: -5px; background: #fff; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.3), 0 0 10px rgba(88, 196, 255, 0.9); }
+  body.look-metal .grabdot::after { width: 30px; height: 30px; left: -15px; top: -15px; box-shadow: inset 0 0 0 1.5px #58c4ff; animation: grabring 1.1s ease-in-out infinite; }
+  @keyframes grabring { 0%, 100% { transform: scale(0.75); opacity: 0.95; } 50% { transform: scale(1.15); opacity: 0.45; } }
+  .cursor { position: absolute; left: 0; top: 0; width: 0; height: 0; opacity: 0; --pinch: 0; z-index: 2; }   /* above panes made later */
+  .cursor::before {
+    content: ""; position: absolute;
+    width: calc(var(--fs) * 0.8); height: calc(var(--fs) * 0.8);
+    left: calc(var(--fs) * -0.4); top: calc(var(--fs) * -0.4);
+    border-radius: 50%;
+    transform: scale(calc(1 - 0.58 * var(--pinch)));
+    transition: transform 0.12s ease-out, background-color 0.12s ease-out;
+    background: rgba(255, 255, 255, calc(0.10 + 0.9 * var(--pinch)));
+    box-shadow: inset 0 0 0 max(1.5px, calc(var(--fs) * 0.05)) #fff, 0 0 0 1px rgba(0, 0, 0, 0.25), 0 2px calc(var(--fs) * 0.3) rgba(0, 0, 0, 0.35);
+  }
+  /* Debug readout (D). */
+  #swipeRead {
+    position: absolute;
+    left: 16px;
+    bottom: 14px;
+    font: 11px Menlo, Monaco, monospace;
+    color: rgba(255, 255, 255, 0.6);
+    white-space: pre-line;
+    pointer-events: none;
+  }
+
+  .hidden { display: none !important; }
+
+  /* The readout sits inside a 16:9 frame as large as the window allows, centred, so its corner
+     lands on the same place of the picture at any window size. */
+  #dbgStage {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: min(100vw, 177.78vh);
+    height: min(56.25vw, 100vh);
+    transform: translate(-50%, -50%);
+    overflow: hidden;
+    pointer-events: none;
+  }
+
+/* The drawing sheet beside a picked part (src/panel.js): one dark frosted sheet with a hairline
+   rim. Sizes hang off --fs so the text scales with the frame. Moved by transform only. */
+#live {
+  position: absolute; left: 0; top: 0; opacity: 0; pointer-events: none; box-sizing: border-box;
+  display: flex; flex-direction: column; overflow: hidden;
+  padding: calc(var(--fs) * 0.34) calc(var(--fs) * 0.42);
+  border-radius: calc(var(--fs) * 0.5);
+  background: linear-gradient(180deg, rgba(40, 43, 52, 0.52), rgba(14, 15, 19, 0.62));
+  -webkit-backdrop-filter: blur(calc(var(--fs) * 0.55)) saturate(1.3) brightness(0.6);
+  backdrop-filter: blur(calc(var(--fs) * 0.55)) saturate(1.3) brightness(0.6);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.32), 0 calc(var(--fs) * 0.4) calc(var(--fs) * 1) rgba(0, 0, 0, 0.3);
+  transition: opacity 0.35s ease;
+  will-change: transform, opacity;
+}
+#live.shown { opacity: 1; }
+#live.shown.faded { opacity: 0; }
+#live.held { box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.4), 0 calc(var(--fs) * 0.5) calc(var(--fs) * 1.2) rgba(0, 0, 0, 0.38); }
+
+/* The sheet is laid out in units of 1 percent of its width (--u), and laid out again at the
+   new width when it is resized. */
+#live.json { padding: 0; }
+#live.json .claude { display: block; position: absolute; left: 0; top: 0; box-sizing: border-box; padding: calc(var(--u) * 3); }
+.claude .wires { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
+.claude .hair { fill: none; stroke: rgba(255, 255, 255, 0.3); stroke-width: 1px; }
+/* Butt caps on the drawn lines: a round cap would show as a dot before the line starts drawing. */
+.claude .link, .claude .tip { fill: none; stroke: rgba(255, 255, 255, 0.62); stroke-width: 1px; stroke-linecap: butt; stroke-linejoin: round; }
+.claude .tip { stroke-linecap: round; }
+/* The one opening animation: things fade in place, lines draw along their length. No bounce. */
+.claude .a { animation: ljIn 0.3s ease-out both; }
+.claude.still .a, .claude.still .draw { animation: none; }
+.claude.still .draw { stroke-dashoffset: 0; }
+/* Dash 1, gap 2: at offset 1 the next dash starts past the path's end, so nothing shows before
+   its turn (an equal gap left a speck at the end). */
+.claude .draw { stroke-dasharray: 1 2; stroke-dashoffset: 1; animation: ljDraw 0.35s ease-out both; }
+@keyframes ljIn { from { opacity: 0; transform: translateY(calc(var(--u) * 0.4)); } to { opacity: 1; transform: none; } }
+@keyframes ljDraw { to { stroke-dashoffset: 0; } }
+
+  /* The pane above, laid out as an engineering drawing.
+     Sizes in --u, 1 percent of the pane width. Hairlines and lettering only, no fills. */
+  #live.sheet .claude { padding: 0; }
+  .sheet .border { position: absolute; inset: calc(var(--u) * 2.2); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.42); }
+  /* Faint drafting grid behind the views. */
+  .sheet .views {
+    position: absolute; left: calc(var(--u) * 2.2); top: calc(var(--u) * 2.2); width: calc(var(--u) * 61); bottom: calc(var(--u) * 15.2);
+    background-image: linear-gradient(rgba(255, 255, 255, 0.045) 1px, transparent 1px), linear-gradient(90deg, rgba(255, 255, 255, 0.045) 1px, transparent 1px);
+    background-size: calc(var(--u) * 3.05) calc(var(--u) * 3.05);
+    box-shadow: 1px 0 0 rgba(255, 255, 255, 0.42);
+  }
+  .sheet .cap { font: 600 calc(var(--u) * 1.45)/1 system-ui, -apple-system, sans-serif; letter-spacing: 0.14em; text-transform: uppercase; color: rgba(255, 255, 255, 0.55); white-space: nowrap; }
+  .sheet .side { position: absolute; left: calc(var(--u) * 65.4); right: calc(var(--u) * 4.4); top: calc(var(--u) * 4.6); bottom: calc(var(--u) * 16.4); overflow: hidden; }
+  .sheet .table { margin: calc(var(--u) * 1.2) 0 calc(var(--u) * 3.2); }
+  .sheet .tr { display: flex; justify-content: space-between; align-items: baseline; gap: calc(var(--u) * 1); padding: calc(var(--u) * 0.85) 0; box-shadow: 0 1px 0 rgba(255, 255, 255, 0.14); }
+  .sheet .tr span { font: 400 calc(var(--u) * 1.75)/1.2 system-ui, -apple-system, sans-serif; color: rgba(255, 255, 255, 0.6); }
+  .sheet .tr b { font: 500 calc(var(--u) * 1.9)/1.2 Menlo, "SF Mono", Monaco, monospace; font-variant-numeric: tabular-nums; color: #fff; white-space: nowrap; }
+  .sheet .tr i { font-style: normal; font-weight: 400; margin-left: calc(var(--u) * 0.6); color: rgba(255, 255, 255, 0.5); }
+  .sheet .notes { margin: calc(var(--u) * 1.2) 0 0; padding-left: calc(var(--u) * 3.6); font: 400 calc(var(--u) * 1.7)/1.38 system-ui, -apple-system, sans-serif; color: rgba(255, 255, 255, 0.72); }
+  .sheet .notes li { margin-bottom: calc(var(--u) * 0.9); }
+  .sheet .notes li::marker { color: rgba(255, 255, 255, 0.45); font-family: Menlo, "SF Mono", Monaco, monospace; }
+  /* Title block along the bottom edge: ruled cells, small caption over each value. */
+  .sheet .tblock { position: absolute; left: calc(var(--u) * 2.2); right: calc(var(--u) * 2.2); bottom: calc(var(--u) * 2.2); height: calc(var(--u) * 13); display: grid; grid-template-columns: 2.1fr 1.5fr 1fr; grid-template-rows: 1.25fr 1fr; box-shadow: 0 -1px 0 rgba(255, 255, 255, 0.42); }
+  .sheet .cell { display: flex; flex-direction: column; justify-content: center; gap: calc(var(--u) * 0.7); padding: 0 calc(var(--u) * 1.8); min-width: 0; box-shadow: inset -1px -1px 0 rgba(255, 255, 255, 0.22); }
+  .sheet .cell span { font: 600 calc(var(--u) * 1.15)/1 system-ui, -apple-system, sans-serif; letter-spacing: 0.14em; text-transform: uppercase; color: rgba(255, 255, 255, 0.45); }
+  .sheet .cell b { font: 500 calc(var(--u) * 1.75)/1.1 system-ui, -apple-system, sans-serif; color: rgba(255, 255, 255, 0.92); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sheet .cell.name { grid-row: 1 / 3; }
+  .sheet .cell.name b { font: 600 calc(var(--u) * 3.3)/1.1 system-ui, -apple-system, sans-serif; letter-spacing: 0.01em; color: #fff; white-space: normal; }
+  .sheet .arrowhd { fill: rgba(255, 255, 255, 0.8); stroke: none; }
+  /* A dimension figure sits on its line, with the sheet colour behind it so the line breaks. */
+  .sheet .fig { position: absolute; translate: -50% -50%; padding: calc(var(--u) * 0.25) calc(var(--u) * 0.9); font: 500 calc(var(--u) * 1.75)/1 Menlo, "SF Mono", Monaco, monospace; font-variant-numeric: tabular-nums; color: #fff; background: rgb(24, 26, 32); border-radius: calc(var(--u) * 0.5); white-space: nowrap; }
+
+  canvas#c { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  /* Help card (src/overlay.js): the few things that work right now, top right, away from the
+     face and the engine. Its rows change with the state. I hides and shows it. The same frosted
+     sheet as the part's drawing sheet. Nothing of it shows in record mode. */
+  #help {
+    position: fixed; right: 20px; top: 20px; width: 372px; box-sizing: border-box; z-index: 3;
+    padding: 10px 18px; border-radius: 14px; pointer-events: none;
+    background: linear-gradient(180deg, rgba(40, 43, 52, 0.62), rgba(14, 15, 19, 0.72));
+    -webkit-backdrop-filter: blur(16px) saturate(1.3) brightness(0.6);
+    backdrop-filter: blur(16px) saturate(1.3) brightness(0.6);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.32), 0 12px 30px rgba(0, 0, 0, 0.3);
+    font: 400 15px/1.5 system-ui, -apple-system, sans-serif; color: rgba(255, 255, 255, 0.92);
+    transition: opacity 0.3s ease;
+  }
+  #help.folded { opacity: 0; visibility: hidden; }
+  #help .row { display: flex; justify-content: space-between; align-items: baseline; gap: 14px; padding: 4px 0; white-space: nowrap; box-shadow: 0 1px 0 rgba(255, 255, 255, 0.09); }
+  #help .row:last-of-type { box-shadow: none; }
+  #help .row span { color: rgba(255, 255, 255, 0.95); }
+  #help .row b { font-weight: 400; color: rgba(255, 255, 255, 0.62); text-align: right; }
+  #help kbd {
+    display: inline-block; min-width: 1.1em; padding: 0 6px; border-radius: 5px; text-align: center;
+    font: 500 12px/20px Menlo, "SF Mono", Monaco, monospace; color: #fff;
+    background: rgba(255, 255, 255, 0.08); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.4);
+  }
+  /* Only shown while the camera or the hand tracking is not running. */
+  #help #status { padding: 4px 0 2px; font-size: 13px; color: rgba(255, 190, 120, 0.9); }
+  #help #status:empty { display: none; }
+  body.record #help { display: none; }
+  /* B: black background. The camera picture is not shown; the video keeps playing, so the hands
+     are still tracked and the metal is still lit by the room. */
+  body.black video#cam { opacity: 0; }
+  /* P: "saved" note, never part of the saved picture (that is the engine canvas alone). */
+  #toast {
+    position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 4; padding: 5px 14px; border-radius: 10px; pointer-events: none;
+    background: rgba(20, 22, 27, 0.8); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.2);
+    font: 400 13px/20px system-ui, -apple-system, sans-serif; color: rgba(255, 255, 255, 0.8);
+    opacity: 0; transition: opacity 0.4s ease;
+  }
+  #toast.on { opacity: 1; }
+</style>
+</head>
+<body>
+<video id="cam" muted playsinline autoplay></video>
+<canvas id="c"></canvas>
+<canvas id="hand-overlay"></canvas>
+<div id="glassCursors"></div>
+<div id="frameRect"></div>
+<div id="live" class="json"><div class="claude"></div></div>
+<div id="dbgStage">
+  <div id="swipeRead"></div>
+</div>
+<div id="help"><div id="helpRows"></div><div id="status"></div></div>
+<div id="toast"></div>
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>

@@ -1,0 +1,30 @@
+V8 engine
+The app from the video.
+
+Copyright Volvex AI. Free to use and modify for personal projects.
+
+This covers index.html, serve.mjs, go, and everything in the src/, hands/ (except hands/vendor/),
+check/, spec/ and cache/ folders.
+
+
+Third party files in hands/vendor/
+
+The files in hands/vendor/ are not Volvex AI's work. They come from Google's MediaPipe
+and are shipped unchanged so hand tracking works without an internet connection.
+
+  hands/vendor/vision_bundle.mjs
+  hands/vendor/wasm/vision_wasm_internal.js
+  hands/vendor/wasm/vision_wasm_internal.wasm
+    From the npm package @mediapipe/tasks-vision, version 1.2.3.
+    Copyright Google LLC. Licensed under the Apache License, Version 2.0.
+
+  hands/vendor/hand_landmarker.task
+    The MediaPipe Hand Landmarker model.
+    Copyright Google LLC. Licensed under the Apache License, Version 2.0,
+    as stated on its model card.
+
+The full Apache License 2.0 text is in hands/vendor/LICENSE-APACHE-2.0.txt.
+You may also read it at http://www.apache.org/licenses/LICENSE-2.0
+
+three.js is not in this folder. npm installs it on the first start.
+MIT License. Copyright three.js authors.
